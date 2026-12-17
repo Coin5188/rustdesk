@@ -1,0 +1,162 @@
+name: Build CoinHost managed Windows x64
+on:
+  push:
+    branches: [coinhost-managed-1.5.5]
+    paths: ['.github/coinhost/**', '.github/workflows/build-coin-host-win.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SCITER_RUST_VERSION: "1.75"
+  RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  FLUTTER_VERSION: "3.24.5"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+
+  build-coin-host-win-x64:
+    name: Build CoinHost Windows x64
+    needs: [generate-bridge]
+    runs-on: windows-2022
+    steps:
+      - name: Export GitHub Actions cache environment variables
+        uses: actions/github-script@v6
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: Checkout source code (with submodules)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Apply managed host policy
+        run: python .github/coinhost/prepare.py
+
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Flutter (native Windows tar, no unzip dependency)
+        run: |
+          $flutterDir = "C:\hostedtoolcache\windows\flutter\stable-${{ env.FLUTTER_VERSION }}-x64"
+          $parentDir = Split-Path -Parent $flutterDir
+          New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\flutter_windows_${{ env.FLUTTER_VERSION }}-stable.zip"
+          curl.exe -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_${{ env.FLUTTER_VERSION }}-stable.zip" -o $zipPath
+          $tmpExtract = "$env:RUNNER_TEMP\flutter_extract"
+          if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
+          New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+          tar.exe -xf $zipPath -C $tmpExtract
+          if (Test-Path $flutterDir) { Remove-Item -Recurse -Force $flutterDir }
+          Move-Item -Path "$tmpExtract\flutter" -Destination $flutterDir
+          Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
+          "$flutterDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$flutterDir\bin\cache\dart-sdk\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FLUTTER_ROOT=$flutterDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$flutterDir\bin\flutter.bat" --version
+
+      - name: Replace engine with RustDesk custom Flutter engine
+        run: |
+          flutter doctor -v
+          flutter precache --windows
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+          mv -Force windows-x64-release/* C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+      - name: Patch Flutter 3.24 dropdown filter
+        shell: bash
+        run: |
+          if [ -f .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff ]; then
+            cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$(dirname "$(dirname "$(which flutter)")")"
+            cd "$(dirname "$(dirname "$(which flutter)")")"
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff || true
+          fi
+
+      - name: Get Flutter packages
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: "rustfmt"
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: x86_64-pc-windows-msvc
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          $VCPKG_ROOT/vcpkg install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+
+      - name: Save vcpkg binary cache
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: x86_64-pc-windows-msvc
+      - name: Build and test Windows host
+        run: |
+          $ErrorActionPreference = "Stop"
+          python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          Move-Item .\flutter\build\windows\x64\runner\Release CoinHost
+          Rename-Item CoinHost\rustdesk.exe CoinHost.exe
+          $version = (& .\CoinHost\CoinHost.exe --version | Out-String).Trim()
+          Write-Host "CoinHost --version returned [$version], exit $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0 -or $version -ne "1.5.5") { throw 'Version mismatch' }
+      - name: Pack and verify installer
+        run: |
+          $ErrorActionPreference = "Stop"
+          (Get-Content res/manifest.xml | Where-Object { $_ -notmatch 'dpiAware' }) | Set-Content res/manifest.xml
+          Push-Location libs/portable
+          python3 -m pip install -r requirements.txt
+          python3 generate.py -f ../../CoinHost/ -o . -e ../../CoinHost/CoinHost.exe -l 9
+          if ($LASTEXITCODE) { throw 'Packaging failed' }
+          Pop-Location
+          $exe = 'CoinHost-1.5.5-x86_64.exe'
+          Move-Item target/release/rustdesk-portable-packer.exe $exe
+          python3 .github/coinhost/verify.py $exe CoinHost
+          if ($LASTEXITCODE) { throw 'Verification failed' }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  $exe" | Set-Content "$exe.sha256" -Encoding ascii
+          Write-Host "Installer SHA256 $hash"
+      - name: Upload verified CoinHost
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: CoinHost-1.5.5-x86_64
+          path: |
+            CoinHost-1.5.5-x86_64.exe
+            CoinHost-1.5.5-x86_64.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
