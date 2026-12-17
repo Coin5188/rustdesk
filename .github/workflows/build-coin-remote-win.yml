@@ -69,12 +69,25 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
-      - name: Install Flutter
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          architecture: x64
+      - name: Install Flutter (native Windows tar, no unzip dependency)
+        run: |
+          $flutterDir = "C:\hostedtoolcache\windows\flutter\stable-${{ env.FLUTTER_VERSION }}-x64"
+          $parentDir = Split-Path -Parent $flutterDir
+          New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\flutter_windows_${{ env.FLUTTER_VERSION }}-stable.zip"
+          curl.exe -fsSL "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_${{ env.FLUTTER_VERSION }}-stable.zip" -o $zipPath
+          $tmpExtract = "$env:RUNNER_TEMP\flutter_extract"
+          if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
+          New-Item -ItemType Directory -Force -Path $tmpExtract | Out-Null
+          tar.exe -xf $zipPath -C $tmpExtract
+          if (Test-Path $flutterDir) { Remove-Item -Recurse -Force $flutterDir }
+          Move-Item -Path "$tmpExtract\flutter" -Destination $flutterDir
+          Remove-Item -Force $zipPath -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force $tmpExtract -ErrorAction SilentlyContinue
+          "$flutterDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$flutterDir\bin\cache\dart-sdk\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "FLUTTER_ROOT=$flutterDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & "$flutterDir\bin\flutter.bat" --version
 
       - name: Replace engine with RustDesk custom Flutter engine
         run: |
